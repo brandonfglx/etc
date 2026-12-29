@@ -13,7 +13,12 @@ Slash commands (handled by client/daemon, never forwarded):
     /quit <program> [--force]  stop one program (refused if it breaks shutdown order)
     /close                     detach UI, keep programs running
     /exit                      stop all, in xmrig > p2pool > monerod order
-    /help                      short help
+    /help [command]            command list, or details for one command
+
+Ctrl-C clears the input line, or (when it is empty) stops all programs
+like /exit; pressing it again while stopping detaches the console. When
+the console closes it prints any programs (and the daemon) still running
+in the background.
 
 Wire protocol: newline-delimited JSON over a Unix stream socket.
 """
@@ -60,11 +65,36 @@ BUFFER_MAX_LINES = 3000
 SNAPSHOT_TAIL = 1000
 PROTOCOL_VERSION = 2  # v2: output carries styled runs ("lines"), not plain "data"
 
+# /help with no argument shows HELP_TEXT (the short list); /help <command>
+# shows that command's entry from HELP_TOPICS.
+HELP_TOPICS = {
+    "switch": "/switch <prog>: select which running program is shown and "
+              "receives input (prog = monerod|p2pool|xmrig, m/p/x ok; Tab cycles)",
+    "new": "/new <prog> [flags...]: launch a program now (prog = "
+           "monerod|p2pool|xmrig, m/p/x ok); a config flag among the flags "
+           "replaces the default config",
+    "quit": "/quit <prog> [--force|-f]: stop one program; refused while a "
+            "program earlier in the xmrig > p2pool > monerod shutdown order "
+            "is still running, unless --force",
+    "close": "/close: detach this console, keeping the programs and daemon "
+             "running in the background; rerun xmrmine to reattach",
+    "exit": "/exit: stop all programs in xmrig > p2pool > monerod order; "
+            "the daemon exits once they have stopped",
+    "help": "/help [command]: show the command list, or details for one command",
+}
 HELP_TEXT = (
-    "/switch <prog> · /new <prog> [flags] · /quit <prog> [--force|-f] · "
-    "/close (detach, keep running) · /exit (stop all: xmrig > p2pool > monerod) · "
-    "prog = monerod|p2pool|xmrig (m/p/x ok); type anything else + Enter to send to selected program"
+    "Commands: " + " · ".join("/" + name for name in HELP_TOPICS) +
+    " · /help <command> for details · Ctrl-C (empty line) stops all; "
+    "again while stopping detaches · anything else + Enter goes to the selected program"
 )
+
+
+def help_topic_text(topic):
+    """Detailed /help text for a command name, or None if unknown."""
+    topic = (topic or "").strip().lower().lstrip("/")
+    if topic in ("command", "commands"):
+        topic = "help"
+    return HELP_TOPICS.get(topic)
 
 
 def normalize_program(name):
@@ -97,6 +127,85 @@ def runtime_dir():
 
 def socket_path_for(rdir):
     return os.path.join(rdir, "xmrmine.sock")
+
+
+def daemon_pid_path_for(rdir):
+    return os.path.join(rdir, "daemon.pid")
+
+
+def pid_alive(pid):
+    """True if a process with this pid currently exists."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, just owned by someone else
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def read_daemon_pid(rdir):
+    try:
+        with open(daemon_pid_path_for(rdir), "r") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def remaining_processes(programs, daemon_pid=None, is_alive=pid_alive):
+    """Processes still running after the client disconnects.
+
+    `programs` maps name -> describe() dict (status/pid). Returns
+    [(name, pid, status), ...] for programs that are starting, running
+    or stopping and whose pid is still alive, plus the daemon itself
+    (named "xmrmine daemon") when its pid is alive. Programs whose pid
+    is known to be dead are dropped, so the result reflects the moment
+    the console closed rather than its last state broadcast.
+    """
+    remaining = []
+    ordered = [n for n in STOP_ORDER if n in programs]
+    ordered += [n for n in programs if n not in STOP_ORDER]
+    seen_pids = set()
+    for name in ordered:
+        info = programs.get(name) or {}
+        if info.get("status") not in ("starting", "running", "stopping"):
+            continue
+        pid = info.get("pid")
+        if pid is not None and not is_alive(pid):
+            continue
+        if pid is not None:
+            seen_pids.add(pid)
+        remaining.append((name, pid, info.get("status")))
+    if (daemon_pid is not None and daemon_pid not in seen_pids
+            and is_alive(daemon_pid)):
+        remaining.append(("xmrmine daemon", daemon_pid, "running"))
+    return remaining
+
+
+def format_remaining_note(remaining):
+    """Console lines printed after the curses UI has been torn down."""
+    if not remaining:
+        return ["[*] xmrmine TUI closed. All programs stopped; nothing "
+                "left running in the background."]
+    lines = ["[*] xmrmine TUI closed. Still running in the background:"]
+    for name, pid, status in remaining:
+        pid_text = "pid %s" % pid if pid is not None else "no pid known"
+        lines.append("    %s (%s, %s)" % (name, pid_text, status or "running"))
+    if any(name == "xmrmine daemon" for name, _pid, _status in remaining):
+        lines.append("[*] Re-run xmrmine to reattach; stop them from the "
+                     "TUI with /exit.")
+    else:
+        lines.append("[*] The xmrmine daemon is gone; stop any programs "
+                     "above manually if needed.")
+    return lines
 
 
 def set_winsize(fd, rows, cols):
@@ -562,7 +671,7 @@ class Supervisor(object):
         self.rdir = rdir
         self.log_dir = log_dir or os.path.join(rdir, "logs")
         self.sock_path = socket_path_for(rdir)
-        self.pid_path = os.path.join(rdir, "daemon.pid")
+        self.pid_path = daemon_pid_path_for(rdir)
         self.programs = {}
         self.selected = None
         self.defaults = default_registry()
@@ -1309,6 +1418,57 @@ def connect_client(rdir):
         "could not start xmrmine daemon (see %s)" % log_path)
 
 
+def probe_running(rdir=None, timeout=2.0):
+    """True if a daemon is reachable and tracks any active program.
+
+    Unlike connect_client this never spawns a daemon. Used by
+    xmrmine.sh for a bare `xmrmine` invocation: reattach when programs
+    are already running in the background, otherwise show help.
+    """
+    path = socket_path_for(rdir or runtime_dir())
+    if not os.path.exists(path):
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(path)
+        sock.sendall((json.dumps({
+            "type": "hello", "version": PROTOCOL_VERSION,
+            "defaults": {}, "term": {},
+        }) + "\n").encode("utf-8"))
+        buf = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not data:
+                break
+            buf.extend(data)
+            while b"\n" in buf:
+                line, _, rest = buf.partition(b"\n")
+                buf = bytearray(rest)
+                if not line.strip():
+                    continue
+                try:
+                    msg = json.loads(line.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if msg.get("type") in ("snapshot", "state"):
+                    return any(
+                        (p.get("status") in ("starting", "running", "stopping"))
+                        for p in (msg.get("programs") or []))
+        return False
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def initial_specs(names, bins, configs, defaults):
     """Build daemon start_batch specs from --initial-* CLI values."""
     specs = []
@@ -1326,6 +1486,33 @@ def initial_specs(names, bins, configs, defaults):
 
 def run_client(args):
     rdir = args.runtime_dir or runtime_dir()
+
+    # Ctrl-C/SIGTERM must never surface as KeyboardInterrupt or kill the
+    # process mid-curses: queue the signal and let the UI loop act on it
+    # (see handle_ctrl_c/handle_sigterm below). Installed before talking
+    # to the daemon so it also covers startup, before curses owns the
+    # terminal. Explicitly (re)installing the handler matters when this
+    # process was started in the background, where SIGINT is inherited
+    # as ignored and Python would otherwise leave it that way.
+    signal_requests = []
+    previous_handlers = {}
+
+    def _queue_signal(signum, frame):
+        signal_requests.append(signum)
+
+    try:
+        for _sig in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[_sig] = signal.signal(_sig, _queue_signal)
+    except (ValueError, OSError):
+        previous_handlers = {}
+
+    def restore_signal_handlers():
+        for _sig, _prev in previous_handlers.items():
+            try:
+                signal.signal(_sig, _prev)
+            except (ValueError, OSError):
+                pass
+
     defaults = default_registry()
     # --initial-bin/--initial-config override defaults for named programs
     for name, binary, config in zip(args.initial_name or [],
@@ -1339,6 +1526,7 @@ def run_client(args):
         sock = connect_client(rdir)
     except (OSError, RuntimeError) as exc:
         print("xmrmine: %s" % exc, file=sys.stderr)
+        restore_signal_handlers()
         return 1
     sock.setblocking(False)
     ui = UiState()
@@ -1476,7 +1664,17 @@ def run_client(args):
                     else:
                         send({"type": "quit", "name": name, "force": force})
             elif cmd == "help":
-                set_notice(HELP_TEXT, timeout=8.0, level="info")
+                if len(cmd_args) > 1:
+                    set_notice("Usage: /help [command]", level="warning")
+                elif cmd_args:
+                    topic_text = help_topic_text(cmd_args[0])
+                    if topic_text is None:
+                        set_notice("Unknown help topic: %s (try /help)"
+                                   % cmd_args[0], level="error")
+                    else:
+                        set_notice(topic_text, timeout=8.0, level="info")
+                else:
+                    set_notice(HELP_TEXT, timeout=8.0, level="info")
             else:
                 set_notice("Unknown command: /%s (try /help)" % cmd, level="error")
             return
@@ -1500,7 +1698,12 @@ def run_client(args):
     exit_code = 0
     try:
         curses.noecho()
-        curses.cbreak()
+        # raw(), not cbreak(): with ISIG off, a terminal Ctrl-C arrives
+        # as the "\x03" key handled below instead of raising SIGINT /
+        # KeyboardInterrupt out of get_wch(). SIGINT/SIGTERM sent with
+        # kill(1) are queued by the handlers installed at startup and
+        # acted on between keypresses (get_wch times out every 100ms).
+        curses.raw()
         color_ok = [False]
         pair_cache = {}
         next_pair = [10]  # pairs 1-4 are the notice colours
@@ -1560,6 +1763,52 @@ def run_client(args):
 
         stdscr.keypad(True)
         stdscr.timeout(100)
+
+        def send_exit_request():
+            """Ask the daemon to stop all programs. False if socket died."""
+            try:
+                send({"type": "exit"})
+                return True
+            except (BrokenPipeError, OSError):
+                ui.daemon_eof = True
+                close_requested[0] = True
+                return False
+
+        def handle_ctrl_c():
+            # Ctrl-C: clear a half-typed line first; on an empty line
+            # stop everything like /exit; pressing it again while the
+            # stack is stopping detaches this console (the daemon keeps
+            # stopping the programs in the background).
+            nonlocal exit_code
+            if ui.input_text:
+                ui.input_text = ""
+                ui.cursor = 0
+            elif ui.exiting:
+                close_requested[0] = True
+            elif not send_exit_request():
+                exit_code = 1
+
+        def handle_sigterm():
+            # Unlike Ctrl-C, termination ignores any half-typed line.
+            nonlocal exit_code
+            if ui.exiting:
+                close_requested[0] = True
+            elif not send_exit_request():
+                exit_code = 1
+
+        def drain_signal_requests():
+            """Act on queued SIGINT/SIGTERM. True if any were handled."""
+            handled = False
+            while signal_requests:
+                signum = signal_requests.pop(0)
+                if signum == signal.SIGINT:
+                    handle_ctrl_c()
+                elif signum == signal.SIGTERM:
+                    handle_sigterm()
+                handled = True
+                if close_requested[0]:
+                    break
+            return handled
 
         def draw():
             rows, cols = stdscr.getmaxyx()
@@ -1638,6 +1887,10 @@ def run_client(args):
 
         draw()
         while not close_requested[0] and not ui.bye:
+            if drain_signal_requests():
+                if close_requested[0]:
+                    break
+                draw()
             if not drain_socket():
                 if not ui.exiting:
                     exit_code = 1
@@ -1687,14 +1940,8 @@ def run_client(args):
                     if cands:
                         idx = cands.index(ui.selected) if ui.selected in cands else -1
                         send({"type": "select", "name": cands[(idx + 1) % len(cands)]})
-                elif key == "\x03":  # Ctrl-C: clear line, or /exit when empty
-                    if ui.input_text:
-                        ui.input_text = ""
-                        ui.cursor = 0
-                    elif ui.exiting:
-                        close_requested[0] = True
-                    else:
-                        send({"type": "exit"})
+                elif key == "\x03":  # Ctrl-C (raw mode: no SIGINT generated)
+                    handle_ctrl_c()
                 elif key == "\x15":  # Ctrl-U
                     ui.input_text = ""
                     ui.cursor = 0
@@ -1772,6 +2019,16 @@ def run_client(args):
             sock.close()
         except OSError:
             pass
+        restore_signal_handlers()
+    # Terminal is restored: report whatever the daemon still owns (the
+    # daemon itself plus any program that did not stop with this
+    # console, e.g. after /close or detaching while stopping). On bye
+    # the daemon is already exiting, so only a program that refused to
+    # stop can remain.
+    remaining = remaining_processes(
+        ui.programs, None if ui.bye else read_daemon_pid(rdir))
+    for line in format_remaining_note(remaining):
+        print(line, flush=True)
     if ui.daemon_eof and not ui.bye and exit_code == 0 and not close_requested[0]:
         print("xmrmine: lost connection to daemon", file=sys.stderr)
         return 1
@@ -1797,6 +2054,8 @@ def main(argv=None):
                         help="run supervisor daemon (internal)")
     parser.add_argument("--runtime-dir", default=None,
                         help="socket/log directory (internal)")
+    parser.add_argument("--probe-running", action="store_true",
+                        help="exit 0 if a daemon tracks active programs (internal)")
     parser.add_argument("--initial-name", action="append", default=[])
     parser.add_argument("--initial-bin", action="append", default=[])
     parser.add_argument("--initial-config", action="append", default=[])
@@ -1806,9 +2065,18 @@ def main(argv=None):
     if len(counts) > 1:
         parser.error("--initial-name/--initial-bin/--initial-config counts differ")
 
-    if args.daemon:
-        return run_daemon(args.runtime_dir or runtime_dir())
-    return run_client(args)
+    try:
+        if args.probe_running:
+            return 0 if probe_running(args.runtime_dir or runtime_dir()) else 1
+        if args.daemon:
+            return run_daemon(args.runtime_dir or runtime_dir())
+        return run_client(args)
+    except KeyboardInterrupt:
+        # Last-resort guard for a SIGINT arriving before run_client /
+        # run_daemon install their flag-based handlers: never dump a
+        # traceback for Ctrl-C. (Inside the TUI, run_client's finally
+        # has already restored the terminal by the time this runs.)
+        return 130
 
 
 if __name__ == "__main__":

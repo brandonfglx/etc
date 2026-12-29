@@ -38,45 +38,144 @@ RUN_MONEROD=false
 RUN_P2POOL=false
 
 usage() {
-    cat <<EOF
+    # usage [TOPIC] [EXIT-CODE]: no topic shows the short top-level help;
+    # a topic shows that command's detail (the help tree). Existing
+    # call sites pass only a numeric exit code.
+    local topic="" code=1
+    if [[ $# -gt 0 && "$1" != [0-9]* ]]; then
+        topic="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"; shift
+    fi
+    if [[ $# -gt 0 ]]; then
+        code="$1"
+    fi
+    case "$topic" in
+    "")
+        cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Launch the selected component(s). On an interactive terminal they run
-under the xmrmine_tui.py console: the selected program's output fills
-the screen, typed input at the bottom bar goes to the selected program
-only when you press Enter, /switch <program> changes selection,
-/new <program> [flags] launches another program, /quit <program>
-stops one (refused if it breaks the xmrig > p2pool > monerod shutdown
-order unless --force), /close detaches the console while keeping the
-programs running (rerun xmrmine to reattach), and /exit stops
-everything in xmrig > p2pool > monerod order. Startup is staggered in
-dependency order (monerod, then p2pool, then xmrig), waiting for each
-to become ready before starting the next. With --no-tui (or a
-non-terminal stdin/stdout) the legacy behaviour applies: a single
-component is exec'd directly, multiple components are supervised and
-Ctrl-C stops everything. At least one component must be selected
-(unless --update alone).
+Launch the Monero mining stack: monerod, p2pool, xmrig.
+
+With no arguments on a terminal, reattaches to the TUI if tracked
+programs are already running in the background; otherwise shows this help.
 
 Options:
-  -m, --monerod          Launch monerod
-  -p, --p2pool           Launch p2pool
-  -x, --xmrig            Launch xmrig
-  -u, --update <component>
-                         Download the latest release of the named
-                         component: monerod, p2pool, or xmrig
-                         (binaries already at the latest version are
-                         skipped). May be repeated. With no component,
-                         updates all components. With no launch flags,
-                         updates and exits without launching.
-  -f, --force            Bypass SHA256 checksum verification failures
-      --no-tui             Legacy mode even on a terminal (no console;
-                           see above). Automatic off-terminal.
-      --xmrig-config <path>    xmrig config (default: ${XMRIG_CONFIG})
-      --monerod-config <path>  monerod config (default: ${MONEROD_CONFIG})
-      --p2pool-config <path>   p2pool config (default: ${P2POOL_CONFIG})
-  -h, --help             Display this help message
+  -m, --monerod              Launch monerod
+  -p, --p2pool               Launch p2pool
+  -x, --xmrig                Launch xmrig
+  -u, --update [COMPONENT]   Update monerod|p2pool|xmrig (repeatable, default: all)
+  -f, --force                Bypass SHA256 checksum verification failures
+      --no-tui               Legacy mode, no TUI console
+      --xmrig-config PATH    xmrig config (default: ${XMRIG_CONFIG})
+      --monerod-config PATH  monerod config (default: ${MONEROD_CONFIG})
+      --p2pool-config PATH   p2pool config (default: ${P2POOL_CONFIG})
+  -h, --help [TOPIC]         Help for TOPIC (run --help TOPIC for detail)
+
+Help topics: tui, monerod, p2pool, xmrig, update, no-tui, config, force
 EOF
-    exit "${1:-1}"
+        ;;
+    tui|console|reattach)
+        cat <<EOF
+Help: tui -- interactive console (default on a terminal)
+
+Selected programs run under the xmrmine_tui.py console: the selected
+program's output fills the screen, and input typed at the bottom bar
+goes to the selected program only when you press Enter. Startup is
+staggered (monerod, then p2pool, then xmrig), waiting for each to
+become ready before starting the next.
+
+Type a slash command at the input bar (or /help in the TUI):
+  /switch <prog>          Select the shown/input program
+  /new <prog> [flags]     Launch another program
+  /quit <prog> [--force]  Stop one program (shutdown order applies)
+  /close                  Detach console; programs keep running
+  /exit                   Stop everything (xmrig > p2pool > monerod)
+  /help [command]         Command list, or detail for one command
+
+Ctrl-C clears the input line, or (empty line) acts like /exit; press it
+again while stopping to detach the console. Bare "xmrmine" reattaches
+to a console when tracked programs are already running.
+EOF
+        ;;
+    monerod|m)
+        cat <<EOF
+Help: monerod (-m, --monerod)
+
+Launch monerod with --config-file (default config: ${MONEROD_CONFIG};
+override with --monerod-config). When several components launch
+together, the next starts once monerod's RPC accept connections
+(config rpc-bind-ip/rpc-bind-port, default 127.0.0.1:18081).
+Update alone with --update monerod.
+EOF
+        ;;
+    p2pool|p)
+        cat <<EOF
+Help: p2pool (-p, --p2pool)
+
+Launch p2pool with --params-file (default config: ${P2POOL_CONFIG};
+override with --p2pool-config). When several components launch
+together, the next starts once p2pool's stratum accepts connections
+(config stratum host:port, default 127.0.0.1:3333).
+Update alone with --update p2pool.
+EOF
+        ;;
+    xmrig|x)
+        cat <<EOF
+Help: xmrig (-x, --xmrig)
+
+Launch xmrig with -c (default config: ${XMRIG_CONFIG}; override with
+--xmrig-config). Update alone with --update xmrig.
+EOF
+        ;;
+    update)
+        cat <<EOF
+Help: update (-u, --update [COMPONENT])
+
+Download the latest release of COMPONENT (monerod, p2pool or xmrig;
+m/p/x and all also accepted). May be repeated, e.g.:
+  --update xmrig --update p2pool     -uxmrig     --update=xmrig
+With no component, updates all three. Binaries already at the latest
+version are skipped. Combined with launch flags, the named components
+are refreshed first, then the selected ones launch; with no launch
+flags it updates and exits without launching.
+EOF
+        ;;
+    no-tui|legacy)
+        cat <<EOF
+Help: no-tui (--no-tui)
+
+Legacy mode even on a terminal (automatically used when stdin/stdout
+is not a terminal). A single component is exec'd directly; two or
+more are supervised with staggered startup and Ctrl-C stops everything.
+On a terminal without --no-tui, see --help tui.
+EOF
+        ;;
+    config|configs|xmrig-config|monerod-config|p2pool-config)
+        cat <<EOF
+Help: config
+
+Set a component's config path (space or = form):
+  --xmrig-config PATH     (default: ${XMRIG_CONFIG})
+  --monerod-config PATH   (default: ${MONEROD_CONFIG})
+  --p2pool-config PATH    (default: ${P2POOL_CONFIG})
+Selected components' config files must exist; missing ones are an error.
+EOF
+        ;;
+    force)
+        cat <<EOF
+Help: force (-f, --force)
+
+Bypass SHA256 checksum verification failures while downloading
+updates (missing checksum entry or hash mismatch). Does not affect
+launching already-installed binaries.
+EOF
+        ;;
+    *)
+        echo "Error: Unknown help topic: $topic" >&2
+        echo "Try: $(basename "$0") --help (topics: tui, monerod, p2pool, xmrig, update, no-tui, config, force)" >&2
+        exit 1
+        ;;
+    esac
+    exit "$code"
 }
 
 set_update_target() {
@@ -114,7 +213,13 @@ while [[ $# -gt 0 ]]; do
         --xmrig)    RUN_XMRIG=true ;;
         --monerod)  RUN_MONEROD=true ;;
         --p2pool)   RUN_P2POOL=true ;;
-        --help)     usage 0 ;;
+        help|--help)
+            if [[ $# -ge 2 && "$2" != -* ]]; then
+                help_topic="$2"; shift; usage "$help_topic" 0
+            else
+                usage 0
+            fi ;;
+        --help=*)   usage "${1#--help=}" 0 ;;
         --xmrig-config)
             if [[ $# -lt 2 || -z "$2" ]]; then
                 echo "Error: --xmrig-config requires a non-empty path." >&2
@@ -174,7 +279,15 @@ while [[ $# -gt 0 ]]; do
                     x) RUN_XMRIG=true ;;
                     m) RUN_MONEROD=true ;;
                     p) RUN_P2POOL=true ;;
-                    h) usage 0 ;;
+                    h)
+                        rest="${cluster:i+1}"
+                        if [[ -n "$rest" ]]; then
+                            usage "$rest" 0
+                        elif [[ $# -ge 2 && "$2" != -* ]]; then
+                            help_topic="$2"; shift; usage "$help_topic" 0
+                        else
+                            usage 0
+                        fi ;;
                     *) echo "Error: Unknown option: -$opt" >&2; usage 1 >&2 ;;
                 esac
             done ;;
@@ -593,12 +706,49 @@ monitor_stack() {
     done
 }
 
+# Sets PYTHON_BIN/TUI_PY (best effort, no errors) for the TUI helper.
+# PYTHON_BIN may be preset to pick a specific interpreter.
+locate_tui() {
+    PYTHON_BIN="${PYTHON_BIN:-}"
+    if [[ -z "$PYTHON_BIN" ]]; then
+        PYTHON_BIN="$(command -v python3 || true)"
+    fi
+    if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+        PYTHON_BIN="/usr/bin/python3"
+    fi
+
+    case "$0" in
+        */*) script_src="$0" ;;
+        *)   script_src="$(command -v "$0" 2>/dev/null || printf '%s' "$0")" ;;
+    esac
+    SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$script_src")" 2>/dev/null && pwd || printf '.')"
+    TUI_PY="${SCRIPT_DIR}/xmrmine_tui.py"
+    if [[ ! -f "$TUI_PY" && -f "${INSTALL_DIR}/xmrmine_tui.py" ]]; then
+        TUI_PY="${INSTALL_DIR}/xmrmine_tui.py"
+    fi
+}
+
+# locate_tui, plus a hard error when the helper is missing/unusable.
+require_tui() {
+    locate_tui
+    if [[ ! -f "$TUI_PY" ]]; then
+        echo "Error: xmrmine_tui.py not found next to $(basename "$0") (expected ${SCRIPT_DIR}/xmrmine_tui.py). Use --no-tui for legacy mode." >&2
+        exit 1
+    fi
+    if ! "$PYTHON_BIN" -c 'import curses, pty, selectors' 2>/dev/null; then
+        echo "Error: $PYTHON_BIN lacks the curses/pty/selectors modules the TUI needs. Use --no-tui for legacy mode." >&2
+        exit 1
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 # No component selected for launch: --update alone updates the named
-# component(s) (or all of them) and exits; anything else is a usage error.
+# component(s) (or all of them) and exits. Otherwise this is a bare
+# invocation: reattach to the TUI when the daemon already tracks
+# running programs, else show help.
 if [[ "$RUN_XMRIG" != true && "$RUN_MONEROD" != true && "$RUN_P2POOL" != true ]]; then
     if [[ "$UPDATE_ALL" == true || "$UPDATE_MONEROD" == true || "$UPDATE_P2POOL" == true || "$UPDATE_XMRIG" == true ]]; then
         detect_platform
@@ -612,8 +762,23 @@ if [[ "$RUN_XMRIG" != true && "$RUN_MONEROD" != true && "$RUN_P2POOL" != true ]]
         fi
         exit 0
     fi
-    echo "Error: No component selected. Use -m/--monerod, -p/--p2pool and/or -x/--xmrig." >&2
-    usage 1 >&2
+    if [[ "$NO_TUI" == true || ! -t 0 || ! -t 1 ]]; then
+        usage 0
+    fi
+    locate_tui
+    if [[ ! -x "$PYTHON_BIN" || ! -f "$TUI_PY" ]]; then
+        usage 0
+    fi
+    probe_status=0
+    "$PYTHON_BIN" "$TUI_PY" --probe-running || probe_status=$?
+    if [[ "$probe_status" -eq 130 ]]; then
+        exit 130
+    fi
+    if [[ "$probe_status" -ne 0 ]]; then
+        usage 0
+    fi
+    # Tracked programs are running: fall through to the TUI handoff
+    # below with no initial components, which reattaches to them.
 fi
 
 # Fail fast on missing configs, before downloading anything.
@@ -641,31 +806,7 @@ if [[ "$RUN_XMRIG" == true ]]; then selected_count=$((selected_count + 1)); fi
 # a specific interpreter. Everything below is the legacy path used for
 # --no-tui and non-terminal stdio.
 if [[ "$NO_TUI" != true && -t 0 && -t 1 ]]; then
-    PYTHON_BIN="${PYTHON_BIN:-}"
-    if [[ -z "$PYTHON_BIN" ]]; then
-        PYTHON_BIN="$(command -v python3 || true)"
-    fi
-    if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
-        PYTHON_BIN="/usr/bin/python3"
-    fi
-
-    case "$0" in
-        */*) script_src="$0" ;;
-        *)   script_src="$(command -v "$0" 2>/dev/null || printf '%s' "$0")" ;;
-    esac
-    SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$script_src")" 2>/dev/null && pwd || printf '.')"
-    TUI_PY="${SCRIPT_DIR}/xmrmine_tui.py"
-    if [[ ! -f "$TUI_PY" && -f "${INSTALL_DIR}/xmrmine_tui.py" ]]; then
-        TUI_PY="${INSTALL_DIR}/xmrmine_tui.py"
-    fi
-    if [[ ! -f "$TUI_PY" ]]; then
-        echo "Error: xmrmine_tui.py not found next to $(basename "$0") (expected ${SCRIPT_DIR}/xmrmine_tui.py). Use --no-tui for legacy mode." >&2
-        exit 1
-    fi
-    if ! "$PYTHON_BIN" -c 'import curses, pty, selectors' 2>/dev/null; then
-        echo "Error: $PYTHON_BIN lacks the curses/pty/selectors modules the TUI needs. Use --no-tui for legacy mode." >&2
-        exit 1
-    fi
+    require_tui
 
     tui_args=()
     if [[ "$RUN_MONEROD" == true ]]; then
@@ -677,7 +818,31 @@ if [[ "$NO_TUI" != true && -t 0 && -t 1 ]]; then
     if [[ "$RUN_XMRIG" == true ]]; then
         tui_args+=(--initial-name xmrig --initial-bin "$XMRIG_BIN" --initial-config "$XMRIG_CONFIG")
     fi
-    exec "$PYTHON_BIN" "$TUI_PY" "${tui_args[@]}"
+    # Supervise the TUI instead of exec'ing it: a terminal Ctrl-C
+    # reaches the TUI itself (it runs the terminal in raw mode and
+    # handles Ctrl-C gracefully), while a SIGINT/SIGTERM sent to this
+    # script is forwarded to the TUI so it can restore the terminal,
+    # stop the programs and report any still running in the background
+    # instead of dying mid-screen. wait returns early when a trap
+    # fires -- before the TUI has actually exited -- so retry it until
+    # the child is gone, then propagate its exit status. stdin is
+    # duplicated explicitly (<&0): bash would otherwise give a
+    # background job /dev/null stdin and terminal keys (incl. Ctrl-C)
+    # would never reach the TUI.
+    # ${tui_args[@]+...} form: an empty array (bare reattach, no
+    # initial components) is an unbound-variable error under set -u
+    # on bash 3.2 when expanded as plain "${tui_args[@]}".
+    "$PYTHON_BIN" "$TUI_PY" ${tui_args[@]+"${tui_args[@]}"} <&0 &
+    tui_pid=$!
+    trap 'kill -INT "$tui_pid" 2>/dev/null || true' INT
+    trap 'kill -TERM "$tui_pid" 2>/dev/null || true' TERM
+    tui_status=0
+    while kill -0 "$tui_pid" 2>/dev/null; do
+        tui_status=0
+        wait "$tui_pid" || tui_status=$?
+    done
+    trap - INT TERM
+    exit "$tui_status"
 fi
 
 # Legacy path: a single component is launched directly (the script
